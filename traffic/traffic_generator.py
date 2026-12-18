@@ -297,11 +297,10 @@ def run_iperf_client(
     port: int = 5201,
 ) -> dict:
     """
-    Run an iperf3 client synchronously and return the result.
-
-    UDP is used when rate_mbps is specified.
-    TCP is used when rate_mbps is None.
+    Run an iperf3 client and reject failed or incomplete measurements.
     """
+    start_time = time.time()
+
     process = start_iperf_client(
         source=source,
         destination_ip=destination_ip,
@@ -311,38 +310,57 @@ def run_iperf_client(
     )
 
     output, _ = process.communicate()
+    end_time = time.time()
+
+    if process.returncode != 0:
+        raise RuntimeError(
+            f"iperf3 failed on {source.name}; "
+            f"exit code={process.returncode}; output={output}"
+        )
+
+    try:
+        iperf_result = json.loads(output)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(
+            f"Invalid iperf3 JSON output from {source.name}: {output}"
+        ) from exc
+
+    if not isinstance(iperf_result, dict):
+        raise RuntimeError("iperf3 returned an invalid JSON structure")
+
+    if iperf_result.get("error"):
+        raise RuntimeError(
+            f"iperf3 reported an error on {source.name}: "
+            f"{iperf_result['error']}"
+        )
 
     protocol = "udp" if rate_mbps is not None else "tcp"
 
     result = {
         "timestamp": datetime.now().isoformat(),
+        "start_time": start_time,
+        "end_time": end_time,
         "source": source.name,
         "destination_ip": destination_ip,
         "protocol": protocol,
         "duration_seconds": duration_seconds,
         "rate_mbps": rate_mbps,
         "raw_output": output,
+        "iperf3": iperf_result,
     }
 
-    try:
-        result["iperf3"] = json.loads(output)
-    except json.JSONDecodeError:
-        result["iperf3"] = None
+    if protocol == "udp":
+        receiver_stats = extract_receiver_udp_stats(iperf_result)
 
-        logger.warning(
-            "[TRAFFIC] Could not parse iperf3 JSON output "
-            "from %s",
-            source.name,
-        )
-
-    if isinstance(result["iperf3"], dict):
-        receiver_stats = extract_receiver_udp_stats(
-            result["iperf3"]
-        )
+        if receiver_stats is None:
+            raise RuntimeError(
+                f"Receiver-side UDP statistics missing for {source.name}"
+            )
 
         result["receiver_stats"] = receiver_stats
 
     return result
+
 
 
 def save_traffic_result(

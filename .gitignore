@@ -63,6 +63,8 @@ dataset/raw/experiment_*.csv
 # Processed datasets (regenerated from preprocessing pipeline)
 dataset/processed/*.csv
 !dataset/processed/.gitkeep
+!dataset/processed/processed_port_metrics.csv
+!dataset/processed/processed_flow_measurements.csv
 
 # Experiment results (generated on simulation machine)
 experiments/results/

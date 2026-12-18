@@ -229,3 +229,73 @@ def test_receiver_udp_stats_from_server_output_text():
     assert stats["lost_packets"] == 0
     assert stats["loss_pct"] == 0.0
     assert abs(stats["jitter_ms"] - 0.046) < 0.0001
+
+
+def test_run_iperf_client_rejects_nonzero_exit(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import traffic.traffic_generator as generator
+
+    process = SimpleNamespace(
+        returncode=1,
+        communicate=lambda: ('{"error":"connection failed"}', None),
+    )
+    monkeypatch.setattr(generator, "start_iperf_client", lambda **kwargs: process)
+
+    with pytest.raises(RuntimeError, match="exit code=1"):
+        generator.run_iperf_client(
+            SimpleNamespace(name="h1"), "10.0.0.2", rate_mbps=5.0
+        )
+
+
+def test_run_iperf_client_rejects_invalid_json(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import traffic.traffic_generator as generator
+
+    process = SimpleNamespace(
+        returncode=0,
+        communicate=lambda: ("not valid json", None),
+    )
+    monkeypatch.setattr(generator, "start_iperf_client", lambda **kwargs: process)
+
+    with pytest.raises(RuntimeError, match="Invalid iperf3 JSON"):
+        generator.run_iperf_client(
+            SimpleNamespace(name="h1"), "10.0.0.2", rate_mbps=5.0
+        )
+
+
+def test_run_iperf_client_rejects_iperf_error(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import pytest
+    import traffic.traffic_generator as generator
+
+    process = SimpleNamespace(
+        returncode=0,
+        communicate=lambda: (json.dumps({"error": "connection refused"}), None),
+    )
+    monkeypatch.setattr(generator, "start_iperf_client", lambda **kwargs: process)
+
+    with pytest.raises(RuntimeError, match="connection refused"):
+        generator.run_iperf_client(
+            SimpleNamespace(name="h1"), "10.0.0.2", rate_mbps=5.0
+        )
+
+
+def test_run_iperf_client_rejects_missing_udp_receiver_stats(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import pytest
+    import traffic.traffic_generator as generator
+
+    process = SimpleNamespace(
+        returncode=0,
+        communicate=lambda: (json.dumps({"start": {}, "end": {}}), None),
+    )
+    monkeypatch.setattr(generator, "start_iperf_client", lambda **kwargs: process)
+
+    with pytest.raises(RuntimeError, match="Receiver-side UDP statistics missing"):
+        generator.run_iperf_client(
+            SimpleNamespace(name="h1"), "10.0.0.2", rate_mbps=5.0
+        )

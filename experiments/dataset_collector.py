@@ -18,6 +18,7 @@ import argparse
 import csv
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -28,21 +29,37 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-DATASET_COLUMNS = [
+PORT_METRICS_COLUMNS = [
+    "experiment_id",
     "timestamp",
-    "source",
-    "destination",
     "switch",
     "port",
-    "throughput_mbps",
-    "delay_ms",
-    "packet_loss_pct",
+    "tx_bytes",
+    "rx_bytes",
+    "tx_throughput_mbps",
+    "rx_throughput_mbps",
     "utilization_pct",
+]
+
+FLOW_MEASUREMENTS_COLUMNS = [
+    "experiment_id",
+    "scenario",
+    "source",
+    "destination",
+    "measurement_start_time",
+    "measurement_end_time",
+    "duration_seconds",
     "traffic_rate_mbps",
-    "queue_length",
-    "link_status",
+    "receiver_throughput_mbps",
+    "receiver_packet_loss_pct",
+    "receiver_jitter_ms",
+    "post_scenario_ping_delay_ms",
+    "post_scenario_ping_packet_loss_pct",
     "label",
 ]
+
+# Backward-compatible name for code importing the old constant.
+DATASET_COLUMNS = PORT_METRICS_COLUMNS
 
 
 def create_experiment_id(scenario: str) -> str:
@@ -169,103 +186,102 @@ def read_monitoring_rows(
 def get_receiver_stats(
     traffic_result: dict[str, Any] | None,
 ) -> dict[str, float]:
-    """
-    Extract validated receiver-side iperf3 statistics.
+    """Extract and validate essential receiver-side iperf3 statistics."""
+    if not isinstance(traffic_result, dict):
+        raise ValueError("Missing iperf3 traffic result")
 
-    Returns -1 for unavailable values rather than fabricating data.
-    """
-    if not traffic_result:
-        return {
-            "throughput_mbps": -1.0,
-            "packet_loss_pct": -1.0,
-            "jitter_ms": -1.0,
-        }
-
-    receiver_stats = traffic_result.get(
-        "receiver_stats"
-    )
+    receiver_stats = traffic_result.get("receiver_stats")
 
     if not isinstance(receiver_stats, dict):
-        return {
-            "throughput_mbps": -1.0,
-            "packet_loss_pct": -1.0,
-            "jitter_ms": -1.0,
-        }
+        raise ValueError("Missing receiver-side iperf3 statistics")
+
+    try:
+        throughput = float(receiver_stats["throughput_mbps"])
+        packet_loss = float(receiver_stats["loss_pct"])
+        jitter = float(receiver_stats.get("jitter_ms", -1.0))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "Missing or invalid essential receiver statistics"
+        ) from exc
+
+    if not math.isfinite(throughput) or throughput < 0:
+        raise ValueError("Invalid receiver throughput")
+
+    if not math.isfinite(packet_loss) or not 0.0 <= packet_loss <= 100.0:
+        raise ValueError("Invalid receiver packet-loss percentage")
+
+    if jitter != -1.0 and (not math.isfinite(jitter) or jitter < 0):
+        raise ValueError("Invalid receiver jitter")
 
     return {
-        "throughput_mbps": float(
-            receiver_stats.get(
-                "throughput_mbps",
-                -1.0,
-            )
-        ),
-        "packet_loss_pct": float(
-            receiver_stats.get(
-                "loss_pct",
-                -1.0,
-            )
-        ),
-        "jitter_ms": float(
-            receiver_stats.get(
-                "jitter_ms",
-                -1.0,
-            )
-        ),
+        "throughput_mbps": throughput,
+        "packet_loss_pct": packet_loss,
+        "jitter_ms": jitter,
     }
 
 
-def build_dataset_rows(
+
+def build_port_metrics_rows(
     monitoring_rows: list[dict[str, str]],
-    scenario: str,
-    source: str,
-    destination: str,
-    delay_ms: float,
-    packet_loss_pct: float,
-    traffic_rate_mbps: float,
-    label: str,
-    receiver_throughput_mbps: float = -1.0,
-    receiver_packet_loss_pct: float = -1.0,
+    experiment_id: str,
 ) -> list[dict[str, Any]]:
-    """
-    Combine actual OpenFlow and end-to-end measurements.
-
-    `throughput_mbps` represents receiver-side iperf3 throughput
-    when available.
-
-    OpenFlow TX throughput remains available through the source
-    monitoring file but is not incorrectly presented as
-    end-to-end throughput.
-    """
+    """Build timestamped port-level observations without flow-level duplication."""
     rows = []
 
     for monitoring_row in monitoring_rows:
-        timestamp = monitoring_row["timestamp"]
-
-        rows.append(
-            {
-                "timestamp": timestamp,
-                "source": source,
-                "destination": destination,
-                "switch": monitoring_row["switch"],
-                "port": monitoring_row["port"],
-                "throughput_mbps": receiver_throughput_mbps,
-                "delay_ms": delay_ms,
-                "packet_loss_pct": (
-                    receiver_packet_loss_pct
-                    if receiver_packet_loss_pct >= 0
-                    else packet_loss_pct
-                ),
-                "utilization_pct": monitoring_row[
-                    "utilization_pct"
-                ],
-                "traffic_rate_mbps": traffic_rate_mbps,
-                "queue_length": -1,
-                "link_status": -1,
-                "label": label,
-            }
-        )
+        rows.append({
+            "experiment_id": experiment_id,
+            "timestamp": monitoring_row["timestamp"],
+            "switch": monitoring_row["switch"],
+            "port": monitoring_row["port"],
+            "tx_bytes": monitoring_row["tx_bytes"],
+            "rx_bytes": monitoring_row["rx_bytes"],
+            "tx_throughput_mbps": monitoring_row["tx_throughput_mbps"],
+            "rx_throughput_mbps": monitoring_row["rx_throughput_mbps"],
+            "utilization_pct": monitoring_row["utilization_pct"],
+        })
 
     return rows
+
+
+def build_flow_measurement_row(
+    experiment_id: str,
+    scenario: str,
+    source: str,
+    destination: str,
+    measurement_start_time: float,
+    measurement_end_time: float,
+    traffic_rate_mbps: float,
+    receiver_stats: dict[str, float],
+    ping_result: dict[str, float],
+    label: str,
+) -> dict[str, Any]:
+    """Build one flow-level record for one actual traffic experiment."""
+    if measurement_end_time < measurement_start_time:
+        raise ValueError("Invalid flow measurement window")
+
+    return {
+        "experiment_id": experiment_id,
+        "scenario": scenario,
+        "source": source,
+        "destination": destination,
+        "measurement_start_time": datetime.fromtimestamp(
+            measurement_start_time, timezone.utc
+        ).isoformat(),
+        "measurement_end_time": datetime.fromtimestamp(
+            measurement_end_time, timezone.utc
+        ).isoformat(),
+        "duration_seconds": round(
+            measurement_end_time - measurement_start_time, 6
+        ),
+        "traffic_rate_mbps": traffic_rate_mbps,
+        "receiver_throughput_mbps": receiver_stats["throughput_mbps"],
+        "receiver_packet_loss_pct": receiver_stats["packet_loss_pct"],
+        "receiver_jitter_ms": receiver_stats["jitter_ms"],
+        "post_scenario_ping_delay_ms": ping_result["delay_ms"],
+        "post_scenario_ping_packet_loss_pct": ping_result["packet_loss_pct"],
+        "label": label,
+    }
 
 
 def collect_experiment(
@@ -283,32 +299,23 @@ def collect_experiment(
     measurement_start_time: float | None = None,
     measurement_end_time: float | None = None,
 ) -> tuple[str, str]:
-    """
-    Collect one dataset segment from an active Mininet experiment.
-
-    The actual traffic scenario must already have been executed.
-    `traffic_result` should contain receiver-side iperf3 data.
-    """
+    """Collect separate port-level and flow-level experiment measurements."""
     del network
 
     if not scenario.strip():
         raise ValueError("scenario cannot be empty")
-
     if not label.strip():
         raise ValueError("label cannot be empty")
-
     if wait_seconds < 0:
+        raise ValueError("wait_seconds cannot be negative")
+    if measurement_start_time is None or measurement_end_time is None:
+        raise ValueError("Actual traffic start_time and end_time are required")
+    if measurement_end_time < measurement_start_time:
         raise ValueError(
-            "wait_seconds cannot be negative"
+            "measurement_end_time cannot precede measurement_start_time"
         )
 
     experiment_id = create_experiment_id(scenario)
-
-    experiment_start = (
-        time.time()
-        if measurement_start_time is None
-        else measurement_start_time
-    )
 
     if wait_seconds:
         time.sleep(wait_seconds)
@@ -319,151 +326,129 @@ def collect_experiment(
         count=ping_count,
     )
 
-    experiment_end = (
-        time.time()
-        if measurement_end_time is None
-        else measurement_end_time
-    )
-
-    if experiment_end < experiment_start:
-        raise ValueError(
-            "measurement_end_time cannot precede "
-            "measurement_start_time"
-        )
-
     monitoring_rows = read_monitoring_rows(
         monitoring_file=monitoring_file,
-        start_time=experiment_start,
-        end_time=experiment_end,
+        start_time=measurement_start_time,
+        end_time=measurement_end_time,
     )
 
     if not monitoring_rows:
         raise RuntimeError(
-            "No monitoring samples found inside the experiment "
-            "window. Check that Ryu is recording fresh port "
-            "statistics. No dataset was saved."
+            "No monitoring samples found inside the experiment window. "
+            "Check that Ryu is recording fresh port statistics. "
+            "No dataset was saved."
         )
 
-    receiver_stats = get_receiver_stats(
-        traffic_result
-    )
+    receiver_stats = get_receiver_stats(traffic_result)
 
     if traffic_rate_mbps < 0 and traffic_result:
-        result_rate = traffic_result.get(
-            "rate_mbps"
-        )
-
+        result_rate = traffic_result.get("rate_mbps")
         if result_rate is not None:
-            traffic_rate_mbps = float(
-                result_rate
-            )
+            traffic_rate_mbps = float(result_rate)
 
-    rows = build_dataset_rows(
+    port_rows = build_port_metrics_rows(
         monitoring_rows=monitoring_rows,
+        experiment_id=experiment_id,
+    )
+
+    flow_row = build_flow_measurement_row(
+        experiment_id=experiment_id,
         scenario=scenario,
         source=source.name,
         destination=destination.name,
-        delay_ms=ping_result["delay_ms"],
-        packet_loss_pct=ping_result[
-            "packet_loss_pct"
-        ],
+        measurement_start_time=measurement_start_time,
+        measurement_end_time=measurement_end_time,
         traffic_rate_mbps=traffic_rate_mbps,
+        receiver_stats=receiver_stats,
+        ping_result=ping_result,
         label=label,
-        receiver_throughput_mbps=receiver_stats[
-            "throughput_mbps"
-        ],
-        receiver_packet_loss_pct=receiver_stats[
-            "packet_loss_pct"
-        ],
     )
 
-    csv_file = os.path.join(
+    port_csv_file = os.path.join(
         output_dir,
-        f"experiment_{experiment_id}.csv",
+        f"experiment_{experiment_id}_port_metrics.csv",
     )
-
+    flow_csv_file = os.path.join(
+        output_dir,
+        f"experiment_{experiment_id}_flow_measurements.csv",
+    )
     metadata_file = os.path.join(
         output_dir,
         f"experiment_{experiment_id}_meta.json",
     )
 
+    write_dataset(port_csv_file, port_rows)
     write_dataset(
-        output_file=csv_file,
-        rows=rows,
+        flow_csv_file,
+        [flow_row],
+        columns=FLOW_MEASUREMENTS_COLUMNS,
     )
 
     metadata = {
         "source": "mininet_experiment",
         "experiment_id": experiment_id,
-        "date": datetime.now(
-            timezone.utc
-        ).isoformat(),
+        "date": datetime.now(timezone.utc).isoformat(),
         "topology": "campus",
         "scenario": scenario,
-        "duration_seconds": round(
-            experiment_end - experiment_start,
-            3,
-        ),
         "controller": "monitoring_controller.py",
         "monitoring_file": monitoring_file,
         "source_host": source.name,
         "destination_host": destination.name,
         "destination_ip": destination.IP(),
+        "measurement_start_time": flow_row["measurement_start_time"],
+        "measurement_end_time": flow_row["measurement_end_time"],
+        "duration_seconds": flow_row["duration_seconds"],
         "ping_count": ping_count,
-        "measured_delay_ms": ping_result[
-            "delay_ms"
-        ],
-        "ping_packet_loss_pct": ping_result[
-            "packet_loss_pct"
-        ],
-        "receiver_throughput_mbps": receiver_stats[
-            "throughput_mbps"
-        ],
-        "receiver_packet_loss_pct": receiver_stats[
-            "packet_loss_pct"
-        ],
-        "receiver_jitter_ms": receiver_stats[
-            "jitter_ms"
-        ],
+        "post_scenario_ping_delay_ms": ping_result["delay_ms"],
+        "post_scenario_ping_packet_loss_pct": ping_result["packet_loss_pct"],
+        "receiver_throughput_mbps": receiver_stats["throughput_mbps"],
+        "receiver_packet_loss_pct": receiver_stats["packet_loss_pct"],
+        "receiver_jitter_ms": receiver_stats["jitter_ms"],
         "traffic_rate_mbps": traffic_rate_mbps,
         "label": label,
-        "monitoring_rows": len(monitoring_rows),
-        "dataset_rows": len(rows),
+        "monitoring_rows": len(port_rows),
+        "flow_measurement_rows": 1,
+        "port_metrics_file": port_csv_file,
+        "flow_measurements_file": flow_csv_file,
         "queue_length": -1,
         "link_status": -1,
         "feature_availability": {
+            "tx_bytes": "Measured from Ryu OpenFlow port statistics",
+            "rx_bytes": "Measured from Ryu OpenFlow port statistics",
+            "tx_throughput_mbps": "Measured from Ryu OpenFlow port statistics",
+            "rx_throughput_mbps": "Measured from Ryu OpenFlow port statistics",
             "utilization_pct": "Measured from Ryu OpenFlow port statistics",
-            "throughput_mbps": "Receiver-side iperf3 measurement; -1 means unavailable",
-            "delay_ms": "Post-scenario ping average repeated across rows",
-            "packet_loss_pct": "Receiver-side iperf3 loss when available; otherwise ping loss",
+            "receiver_throughput_mbps": "Measured from receiver-side iperf3; -1 means unavailable",
+            "receiver_packet_loss_pct": "Measured from receiver-side iperf3; -1 means unavailable",
+            "receiver_jitter_ms": "Measured from receiver-side iperf3; -1 means unavailable",
+            "post_scenario_ping_delay_ms": "Average ping RTT measured after the traffic scenario",
+            "post_scenario_ping_packet_loss_pct": "Ping packet loss measured after the traffic scenario",
             "queue_length": "Not measured; -1 means unavailable",
             "link_status": "Not measured; -1 means unavailable",
         },
         "notes": (
-            "Rows combine port-level OpenFlow monitoring samples "
-            "with flow-level measurements. Receiver throughput and "
-            "UDP packet loss come from iperf3 when available. "
-            "Ping delay is measured after the traffic scenario and "
-            "repeated across that flow's rows; it is not a per-row "
-            "latency measurement. Queue length and link status are "
-            "not measured and are recorded as -1. Do not treat "
-            "repeated flow measurements as independent observations."
+            "Port-level monitoring observations and flow-level measurements "
+            "are stored separately. Both files share the experiment_id. "
+            "Port rows contain actual OpenFlow monitoring samples inside "
+            "the traffic measurement window. The flow CSV contains one "
+            "record for this traffic flow. Ping measurements are collected "
+            "after the traffic scenario and must not be interpreted as "
+            "per-sample time-series latency. Queue length and link status "
+            "are not measured and are recorded as -1."
         ),
     }
 
-    write_metadata(
-        metadata_file=metadata_file,
-        metadata=metadata,
-    )
+    write_metadata(metadata_file, metadata)
 
-    return csv_file, metadata_file
+    return port_csv_file, metadata_file
 
 
 def write_dataset(
     output_file: str,
     rows: list[dict[str, Any]],
+    columns: list[str] = PORT_METRICS_COLUMNS,
 ) -> None:
-    """Write dataset rows using the required schema."""
+    """Write rows using the explicitly selected dataset schema."""
     directory = os.path.dirname(output_file)
 
     if directory:
@@ -477,9 +462,9 @@ def write_dataset(
     ) as file:
         writer = csv.DictWriter(
             file,
-            fieldnames=DATASET_COLUMNS,
+            fieldnames=columns,
+            extrasaction="raise",
         )
-
         writer.writeheader()
         writer.writerows(rows)
 

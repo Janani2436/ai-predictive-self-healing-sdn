@@ -1,3 +1,4 @@
+
 """
 monitoring/monitoring_controller.py
 LINUX-SIMULATION-REQUIRED
@@ -20,7 +21,11 @@ from typing import Dict
 
 from ryu.base import app_manager
 from ryu.controller import ofp_event
-from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
+from ryu.controller.handler import (
+    MAIN_DISPATCHER,
+    DEAD_DISPATCHER,
+    set_ev_cls,
+)
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib import hub
 
@@ -79,7 +84,9 @@ class MonitoringController(app_manager.RyuApp):
             os.makedirs(directory, exist_ok=True)
 
         if not os.path.exists(self.output_file):
-            with open(self.output_file, "w", newline="", encoding="utf-8") as fh:
+            with open(
+                self.output_file, "w", newline="", encoding="utf-8"
+            ) as fh:
                 writer = csv.writer(fh)
                 writer.writerow([
                     "timestamp",
@@ -92,33 +99,64 @@ class MonitoringController(app_manager.RyuApp):
                     "utilization_pct",
                 ])
 
-    @set_ev_cls(ofp_event.EventOFPStateChange, [CONFIG_DISPATCHER, MAIN_DISPATCHER])
+    @set_ev_cls(
+        ofp_event.EventOFPStateChange,
+        [MAIN_DISPATCHER, DEAD_DISPATCHER],
+    )
     def state_change_handler(self, ev) -> None:
         """Track switches as they connect to and disconnect from Ryu."""
         datapath = ev.datapath
+        dpid = getattr(datapath, "id", None)
+
+        if dpid is None:
+            self.logger.warning(
+                "[RYU] Ignoring state-change event with missing datapath ID"
+            )
+            return
 
         if ev.state == MAIN_DISPATCHER:
-            if datapath.id not in self.datapaths:
-                self.datapaths[datapath.id] = datapath
-                logger.info(
-                    "[RYU] Monitoring switch connected: dpid=%s",
-                    self._fmt_dpid(datapath.id),
-                )
+            self.datapaths[dpid] = datapath
 
-        elif ev.state == CONFIG_DISPATCHER:
-            self.datapaths.pop(datapath.id, None)
+            logger.info(
+                "[RYU] Monitoring switch connected: dpid=%s",
+                self._fmt_dpid(dpid),
+            )
+
+        elif ev.state == DEAD_DISPATCHER:
+            self.datapaths.pop(dpid, None)
+
+            stale_keys = [
+                key for key in self.previous_stats
+                if key[0] == dpid
+            ]
+
+            for key in stale_keys:
+                self.previous_stats.pop(key, None)
+
+            logger.info(
+                "[RYU] Monitoring switch disconnected: dpid=%s",
+                self._fmt_dpid(dpid),
+            )
 
     def _monitor(self) -> None:
-        """Continuously request port statistics."""
+        """Continuously request port statistics from connected switches."""
         while True:
             for datapath in list(self.datapaths.values()):
-                self._request_port_stats(datapath)
+                try:
+                    self._request_port_stats(datapath)
+
+                except Exception:
+                    logger.exception(
+                        "[MONITOR] Port statistics request failed: dpid=%s",
+                        self._fmt_dpid(datapath.id),
+                    )
 
             hub.sleep(self.poll_interval)
 
     def _request_port_stats(self, datapath) -> None:
         """Send an OpenFlow port statistics request to one switch."""
         parser = datapath.ofproto_parser
+
         request = parser.OFPPortStatsRequest(
             datapath,
             0,
@@ -132,11 +170,15 @@ class MonitoringController(app_manager.RyuApp):
             self._fmt_dpid(datapath.id),
         )
 
-    @set_ev_cls(ofp_event.EventOFPPortStatsReply, MAIN_DISPATCHER)
+    @set_ev_cls(
+        ofp_event.EventOFPPortStatsReply,
+        MAIN_DISPATCHER,
+    )
     def port_stats_reply_handler(self, ev) -> None:
         """Process real OpenFlow port statistics."""
         datapath = ev.msg.datapath
         dpid = datapath.id
+
         now = time.monotonic()
         timestamp = datetime.now(timezone.utc).isoformat()
 
@@ -149,7 +191,6 @@ class MonitoringController(app_manager.RyuApp):
                 continue
 
             key = (dpid, port_no)
-
             previous = self.previous_stats.get(key)
 
             self.previous_stats[key] = (
@@ -179,7 +220,10 @@ class MonitoringController(app_manager.RyuApp):
                 else 0.0
             )
 
-            utilization_pct = min(100.0, max(0.0, utilization_pct))
+            utilization_pct = min(
+                100.0,
+                max(0.0, utilization_pct),
+            )
 
             rows.append([
                 timestamp,
@@ -197,7 +241,9 @@ class MonitoringController(app_manager.RyuApp):
 
     def _append_rows(self, rows) -> None:
         """Append monitoring measurements to the CSV."""
-        with open(self.output_file, "a", newline="", encoding="utf-8") as fh:
+        with open(
+            self.output_file, "a", newline="", encoding="utf-8"
+        ) as fh:
             writer = csv.writer(fh)
             writer.writerows(rows)
 

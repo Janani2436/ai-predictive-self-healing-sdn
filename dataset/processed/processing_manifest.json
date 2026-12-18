@@ -1,0 +1,30 @@
+{
+  "created_utc": "2026-12-18T13:39:22.810050Z",
+  "source_directory": "dataset/raw",
+  "output_directory": "dataset/processed",
+  "port_metrics": {
+    "input_files": 16,
+    "input_rows": 576,
+    "unique_rows": 432,
+    "duplicate_rows_removed": 144,
+    "conflicting_groups": 0
+  },
+  "flow_measurements": {
+    "input_files": 16,
+    "flow_records": 16,
+    "unique_experiment_ids": 16
+  },
+  "validation": {
+    "port_rows_validated": 432,
+    "flow_rows_validated": 16,
+    "conflicting_duplicate_groups": 0,
+    "raw_files_modified": false
+  },
+  "processing_notes": [
+    "Port observations deduplicated by timestamp, switch and port.",
+    "All duplicate metric values were required to match.",
+    "All associated experiment IDs were retained.",
+    "Independent flow records were not deduplicated.",
+    "October legacy data was excluded."
+  ]
+}

@@ -11,6 +11,8 @@ It does not assume or fabricate congestion results.
 
 import json
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -73,6 +75,8 @@ def run_congestion_scenario(
 
         # Start all clients before waiting for any result.
         for source, destination, port in flows:
+            start_time = time.time()
+
             process = start_iperf_client(
                 source,
                 destination.IP(),
@@ -87,17 +91,59 @@ def run_congestion_scenario(
                     "source": source.name,
                     "destination_ip": destination.IP(),
                     "port": port,
+                    "start_time": start_time,
                 }
             )
 
-        results = []
-
-        # Collect all completed client processes.
-        for client in clients:
+        def collect_client_result(client):
             output, _ = client["process"].communicate()
+            end_time = time.time()
 
-            result = {
+            if client["process"].returncode != 0:
+                raise RuntimeError(
+                    f"iperf3 failed on {client['source']}; "
+                    f"exit code={client['process'].returncode}; "
+                    f"output={output}"
+                )
+
+            try:
+                iperf_result = json.loads(output)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise RuntimeError(
+                    f"Invalid iperf3 JSON from {client['source']}: "
+                    f"{output}"
+                ) from exc
+
+            if not isinstance(iperf_result, dict):
+                raise RuntimeError(
+                    f"Invalid iperf3 JSON structure from "
+                    f"{client['source']}"
+                )
+
+            if iperf_result.get("error"):
+                raise RuntimeError(
+                    f"iperf3 reported an error on "
+                    f"{client['source']}: {iperf_result['error']}"
+                )
+
+            from traffic.traffic_generator import (
+                extract_receiver_udp_stats,
+            )
+
+            receiver_stats = extract_receiver_udp_stats(
+                iperf_result
+            )
+
+            if receiver_stats is None:
+                raise RuntimeError(
+                    f"Receiver-side UDP statistics missing for "
+                    f"{client['source']}"
+                )
+
+            return {
                 "timestamp": datetime.now().isoformat(),
+                "start_time": client["start_time"],
+                "end_time": end_time,
                 "source": client["source"],
                 "destination_ip": client["destination_ip"],
                 "protocol": "udp",
@@ -105,29 +151,16 @@ def run_congestion_scenario(
                 "duration_seconds": duration_seconds,
                 "rate_mbps": rate_mbps,
                 "raw_output": output,
+                "iperf3": iperf_result,
+                "receiver_stats": receiver_stats,
             }
 
-            try:
-                result["iperf3"] = json.loads(output)
-            except json.JSONDecodeError:
-                result["iperf3"] = None
-                logger.warning(
-                    "[TRAFFIC] Could not parse iperf3 JSON from %s",
-                    client["source"],
-                )
-
-            if isinstance(result["iperf3"], dict):
-                from traffic.traffic_generator import (
-                    extract_receiver_udp_stats,
-                )
-
-                result["receiver_stats"] = (
-                    extract_receiver_udp_stats(
-                        result["iperf3"]
-                    )
-                )
-
-            results.append(result)
+        # Collect both processes concurrently so each completion
+        # timestamp reflects its own process rather than loop order.
+        with ThreadPoolExecutor(max_workers=len(clients)) as executor:
+            results = list(
+                executor.map(collect_client_result, clients)
+            )
 
         for result in results:
             save_traffic_result(

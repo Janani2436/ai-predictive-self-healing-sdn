@@ -121,8 +121,6 @@ def collect_scenario_results(
     results: list[dict],
     scenario: str,
     label: str,
-    measurement_start_time: float,
-    measurement_end_time: float,
 ) -> None:
     """Save real traffic and monitoring measurements for each flow."""
     for result in results:
@@ -147,6 +145,21 @@ def collect_scenario_results(
             )
 
         flow_scenario = f"{scenario}_{source.name}_{destination.name}"
+
+        measurement_start_time = result.get("start_time")
+        measurement_end_time = result.get("end_time")
+
+        if measurement_start_time is None or measurement_end_time is None:
+            raise ValueError(
+                f"Traffic result for {source.name} is missing "
+                "its actual start_time or end_time."
+            )
+
+        if measurement_end_time < measurement_start_time:
+            raise ValueError(
+                f"Invalid measurement window for {source.name}: "
+                f"{measurement_start_time} to {measurement_end_time}"
+            )
 
         csv_file, metadata_file = collect_experiment(
             network=network,
@@ -236,21 +249,17 @@ def run_phase5(
             "[PHASE5] Starting normal traffic scenario."
         )
 
-        normal_start_time = time.time()
         normal_results = run_normal_traffic(
             network=network,
             duration_seconds=duration_seconds,
             rate_mbps=normal_rate_mbps,
         )
-        normal_end_time = time.time()
 
         collect_scenario_results(
             network=network,
             results=normal_results,
             scenario="normal",
             label="NORMAL",
-            measurement_start_time=normal_start_time,
-            measurement_end_time=normal_end_time,
         )
 
         logger.info(
@@ -292,21 +301,17 @@ def run_phase5(
             "traffic scenario."
         )
 
-        congestion_start_time = time.time()
         congestion_results = run_congestion_scenario(
             network=network,
             duration_seconds=duration_seconds,
             rate_mbps=congestion_rate_mbps,
         )
-        congestion_end_time = time.time()
 
         collect_scenario_results(
             network=network,
             results=congestion_results,
             scenario="congestion",
             label="CONGESTION",
-            measurement_start_time=congestion_start_time,
-            measurement_end_time=congestion_end_time,
         )
 
         logger.info(
