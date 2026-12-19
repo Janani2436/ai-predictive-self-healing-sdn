@@ -1,0 +1,209 @@
+{
+  "report_generated_utc": "2026-12-19T15:27:03.779747+00:00",
+  "model_file": "ml\\models\\rf_model_20261219_152703.joblib",
+  "model_settings": {
+    "algorithm": "RandomForestClassifier",
+    "n_estimators": 100,
+    "max_depth": 6,
+    "min_samples_leaf": 4,
+    "class_weight": "balanced",
+    "random_state": 42
+  },
+  "features": [
+    "tx_throughput_mbps",
+    "rx_throughput_mbps",
+    "utilization_pct"
+  ],
+  "positive_class": "CONGESTION",
+  "class_distribution": {
+    "development": {
+      "NORMAL": 216,
+      "CONGESTION": 108
+    },
+    "holdout": {
+      "NORMAL": 72,
+      "CONGESTION": 36
+    }
+  },
+  "cross_validation": {
+    "strategy": "LeaveOneGroupOut",
+    "n_folds": 3,
+    "group_column": "experiment_group",
+    "folds": [
+      {
+        "fold": 1,
+        "test_group": 1,
+        "random_forest": {
+          "accuracy": 0.9444444444444444,
+          "precision": 0.8947368421052632,
+          "recall": 0.9444444444444444,
+          "f1": 0.918918918918919,
+          "confusion_matrix": [
+            [
+              68,
+              4
+            ],
+            [
+              2,
+              34
+            ]
+          ]
+        },
+        "majority_baseline": {
+          "accuracy": 0.6666666666666666,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "confusion_matrix": [
+            [
+              72,
+              0
+            ],
+            [
+              36,
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "fold": 2,
+        "test_group": 2,
+        "random_forest": {
+          "accuracy": 0.8611111111111112,
+          "precision": 0.7058823529411765,
+          "recall": 1.0,
+          "f1": 0.8275862068965517,
+          "confusion_matrix": [
+            [
+              57,
+              15
+            ],
+            [
+              0,
+              36
+            ]
+          ]
+        },
+        "majority_baseline": {
+          "accuracy": 0.6666666666666666,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "confusion_matrix": [
+            [
+              72,
+              0
+            ],
+            [
+              36,
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "fold": 3,
+        "test_group": 3,
+        "random_forest": {
+          "accuracy": 0.9166666666666666,
+          "precision": 0.8461538461538461,
+          "recall": 0.9166666666666666,
+          "f1": 0.88,
+          "confusion_matrix": [
+            [
+              66,
+              6
+            ],
+            [
+              3,
+              33
+            ]
+          ]
+        },
+        "majority_baseline": {
+          "accuracy": 0.6666666666666666,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "confusion_matrix": [
+            [
+              72,
+              0
+            ],
+            [
+              36,
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "mean_random_forest": {
+      "accuracy": 0.9074074074074074,
+      "precision": 0.8155910137334286,
+      "recall": 0.9537037037037037,
+      "f1": 0.875501708605157,
+      "confusion_matrix": [
+        [
+          191,
+          25
+        ],
+        [
+          5,
+          103
+        ]
+      ]
+    },
+    "mean_majority_baseline": {
+      "accuracy": 0.6666666666666666,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "confusion_matrix": [
+        [
+          216,
+          0
+        ],
+        [
+          108,
+          0
+        ]
+      ]
+    }
+  },
+  "holdout_evaluation": {
+    "group": 4,
+    "random_forest": {
+      "accuracy": 0.7962962962962963,
+      "precision": 0.6346153846153846,
+      "recall": 0.9166666666666666,
+      "f1": 0.75,
+      "confusion_matrix": [
+        [
+          53,
+          19
+        ],
+        [
+          3,
+          33
+        ]
+      ]
+    },
+    "note": "Holdout evaluated exactly once after cross-validation configuration was fixed."
+  },
+  "feature_importance": {
+    "tx_throughput_mbps": 0.3183764700067886,
+    "rx_throughput_mbps": 0.38617131410026406,
+    "utilization_pct": 0.29545221589294723
+  },
+  "limitations": [
+    "Labels represent the experiment-associated traffic scenario (NORMAL or CONGESTION injection), not independently verified per-port congestion measurements.",
+    "Only four independent experimental groups exist. Cross-validation uses three folds; the variance of the estimate is high.",
+    "Observations within each group are temporally correlated and are not independent samples.",
+    "Scenario labels do not prove that every switch port was congested during a CONGESTION experiment.",
+    "tx_throughput_mbps and utilization_pct are perfectly collinear in this dataset (r \u2248 1.00). The model effectively receives two independent signals, not three.",
+    "Results apply only to this topology and traffic regime. Do not claim generalisation to unseen configurations."
+  ],
+  "data_status": "LINUX-TESTED (source data); WINDOWS-DEV-TESTED (pipeline logic)"
+}
