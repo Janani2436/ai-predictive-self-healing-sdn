@@ -76,6 +76,50 @@ _UNKNOWN_PORT: int = -1
 
 
 # ---------------------------------------------------------------------------
+# Validation helpers (module-level)
+# ---------------------------------------------------------------------------
+
+
+def _require_dpid(value: object, label: str) -> None:
+    """
+    Raise ValueError if *value* is not a plain positive integer DPID.
+
+    Booleans and floats are explicitly rejected even when their numeric
+    value would otherwise appear valid (e.g. ``True == 1`` or ``1.0 == 1``).
+
+    Args:
+        value: Candidate DPID value.
+        label: Parameter name used in the error message.
+
+    Raises:
+        ValueError: If value is a bool, non-integer, or non-positive.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"[OPTIMIZER] {label} must be a positive integer DPID, "
+            f"got {value!r} ({type(value).__name__})."
+        )
+
+
+def _require_port(value: object, label: str) -> None:
+    """
+    Raise ValueError if *value* is not a plain positive integer port number.
+
+    Args:
+        value: Candidate port value.
+        label: Parameter name used in the error message.
+
+    Raises:
+        ValueError: If value is a bool, non-integer, zero, or negative.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"[OPTIMIZER] {label} must be a positive integer port number, "
+            f"got {value!r} ({type(value).__name__})."
+        )
+
+
+# ---------------------------------------------------------------------------
 # Public data types
 # ---------------------------------------------------------------------------
 
@@ -195,8 +239,8 @@ class RouteManager:
         Validate all entries in the port map.
 
         Raises:
-            ValueError: For non-integer DPIDs, non-positive port numbers,
-                        or self-loop keys.
+            ValueError: For boolean or non-integer DPIDs, non-positive or
+                        boolean port numbers, or self-loop keys.
         """
         validated: PortMap = {}
         for key, port in port_map.items():
@@ -206,7 +250,12 @@ class RouteManager:
                     f"(src_dpid, dst_dpid)."
                 )
             src, dst = key
-            if not isinstance(src, int) or not isinstance(dst, int):
+            # Reject booleans before the int check (bool is a subclass of int).
+            if isinstance(src, bool) or not isinstance(src, int) or src < 1:
+                raise ValueError(
+                    f"[OPTIMIZER] Port-map key {key!r}: DPIDs must be integers."
+                )
+            if isinstance(dst, bool) or not isinstance(dst, int) or dst < 1:
                 raise ValueError(
                     f"[OPTIMIZER] Port-map key {key!r}: DPIDs must be integers."
                 )
@@ -215,7 +264,7 @@ class RouteManager:
                     f"[OPTIMIZER] Port-map key {key!r}: src and dst DPIDs "
                     f"must differ (self-loops are not valid links)."
                 )
-            if not isinstance(port, int) or port < 1:
+            if isinstance(port, bool) or not isinstance(port, int) or port < 1:
                 raise ValueError(
                     f"[OPTIMIZER] Port-map entry ({src}, {dst}) -> {port!r}: "
                     f"port number must be a positive integer."
@@ -229,15 +278,16 @@ class RouteManager:
         Validate host attachment entries.
 
         Raises:
-            ValueError: For non-integer DPIDs or non-positive port numbers.
+            ValueError: For boolean or non-integer DPIDs, or non-positive
+                        or boolean port numbers.
         """
         for host_id, (switch_dpid, port) in host_ports.items():
-            if not isinstance(switch_dpid, int):
+            if isinstance(switch_dpid, bool) or not isinstance(switch_dpid, int) or switch_dpid < 1:
                 raise ValueError(
                     f"[OPTIMIZER] Host attachment for '{host_id}': "
                     f"switch_dpid must be an integer, got {switch_dpid!r}."
                 )
-            if not isinstance(port, int) or port < 1:
+            if isinstance(port, bool) or not isinstance(port, int) or port < 1:
                 raise ValueError(
                     f"[OPTIMIZER] Host attachment for '{host_id}': "
                     f"port must be a positive integer, got {port!r}."
@@ -313,9 +363,9 @@ class RouteManager:
         Args:
             path:     Ordered list of switch DPIDs from PathOptimizer.
             src_host: Source host identifier (e.g. 'h1').  Used to find the
-                      ingress port at the first switch.  Optional.
+                      ingress port at the first switch.  Required.
             dst_host: Destination host identifier (e.g. 'h4').  Used to find
-                      the egress port at the last switch.  Optional.
+                      the egress port at the last switch.  Required.
 
         Returns:
             ForwardingPlan with one ForwardingInstruction per switch.
@@ -332,28 +382,49 @@ class RouteManager:
         path: list[int],
         src_host: Optional[str] = None,
         dst_host: Optional[str] = None,
+        *,
+        reverse_path: Optional[list[int]] = None,
     ) -> ForwardingPlan:
         """
         Build a ForwardingPlan for the reverse direction of a path.
 
-        The reversed plan sends traffic from dst_host back to src_host
-        along the same switch sequence but in the opposite order.
+        When ``reverse_path`` is omitted, the supplied ``path`` is reversed
+        internally (legacy behaviour).  When ``reverse_path`` is provided, it
+        is used exactly as supplied without any reversal — it must already be
+        ordered from the original destination switch to the original source
+        switch.  This supports independently optimized return routes from
+        PathOptimizer.
+
+        In both cases, the host roles are swapped: ``dst_host`` becomes the
+        traffic source and ``src_host`` becomes the traffic destination.
 
         Args:
-            path:     Forward-direction path from PathOptimizer (will be
-                      reversed internally).
-            src_host: Original source host (becomes the destination of the
-                      reversed plan).
-            dst_host: Original destination host (becomes the source of the
-                      reversed plan).
+            path:         Forward-direction path (used when ``reverse_path``
+                          is not supplied).
+            src_host:     Original source host (becomes the egress/destination
+                          of the reverse plan).
+            dst_host:     Original destination host (becomes the
+                          ingress/source of the reverse plan).
+            reverse_path: Optional independently optimized reverse path,
+                          provided by PathOptimizer.  When supplied, ``path``
+                          is ignored for routing purposes but the endpoint
+                          validation still checks that ``reverse_path[0]``
+                          matches the access switch of ``dst_host`` and
+                          ``reverse_path[-1]`` matches the access switch of
+                          ``src_host``.
 
         Returns:
-            ForwardingPlan for the reverse direction.
+            ForwardingPlan for the reverse direction (direction="reverse").
 
         Raises:
-            ValueError: Same conditions as build_instructions.
-            KeyError:   Same conditions as build_instructions.
+            ValueError: If endpoint switches are inconsistent with host
+                        attachment, path is empty, or other safety checks fail.
+            KeyError:   If any inter-switch port mapping is missing.
         """
+        if reverse_path is not None:
+            return self._build_plan(
+                reverse_path, dst_host, src_host, direction="reverse"
+            )
         return self._build_plan(
             list(reversed(path)), dst_host, src_host, direction="reverse"
         )
@@ -389,9 +460,30 @@ class RouteManager:
                 "No path was available between source and destination."
             )
 
+        # Reject non-integer or boolean DPID values in the path.
+        for node in path:
+            if isinstance(node, bool) or not isinstance(node, int) or node < 1:
+                raise ValueError(
+                    f"[OPTIMIZER] Path contains invalid DPID {node!r} "
+                    f"({type(node).__name__}). DPIDs must be positive integers."
+                )
+
+        # Reject paths with repeated switches (cycles).
+        if len(path) != len(set(path)):
+            raise ValueError(
+                f"[OPTIMIZER] Path contains repeated switches: {path}. "
+                f"Cyclic paths cannot be used for forwarding."
+            )
+
+        if not src_host or self._host_port(src_host, path[0]) is None:
+            raise ValueError(
+                f"[OPTIMIZER] Source host '{src_host}' has no valid "
+                "attachment. Cannot determine ingress port."
+            )
+
         if len(path) == 1:
             # Single-switch path: src and dst are both directly attached to the
-            # same switch.  We need both host attachment ports to be known.
+            # same switch.  Both host attachment ports must be known.
             switch = path[0]
             in_p = self._host_port(src_host, switch) if src_host else None
             out_p = self._host_port(dst_host, switch) if dst_host else None
@@ -400,6 +492,12 @@ class RouteManager:
                     f"[OPTIMIZER] Single-switch path at dpid={switch}: "
                     f"destination host '{dst_host}' has no port-map entry for "
                     f"this switch. Cannot determine egress port."
+                )
+            if in_p is not None and in_p == out_p:
+                raise ValueError(
+                    f"[OPTIMIZER] Single-switch path at dpid={switch}: "
+                    f"ingress port ({in_p}) and egress port ({out_p}) are identical. "
+                    f"This would create a forwarding loop."
                 )
             instruction = ForwardingInstruction(
                 switch_dpid=switch,
@@ -455,6 +553,14 @@ class RouteManager:
                 # Traffic leaves toward the next switch.
                 next_dpid = path[idx + 1]
                 out_p = self._lookup_port(switch_dpid, next_dpid)
+
+            # Reject identical ingress and egress ports (would create a loop).
+            if in_p is not None and in_p == out_p:
+                raise ValueError(
+                    f"[OPTIMIZER] Switch dpid={switch_dpid} (index {idx}): "
+                    f"ingress port ({in_p}) and egress port ({out_p}) are "
+                    f"identical. This would create a forwarding loop."
+                )
 
             instructions.append(ForwardingInstruction(
                 switch_dpid=switch_dpid,
@@ -523,23 +629,23 @@ class RouteManager:
         Add or update a single port-map entry.
 
         Args:
-            src_dpid: Source switch DPID.
-            dst_dpid: Neighbor switch DPID.
-            port:     Output port number on src_dpid (must be ≥ 1).
+            src_dpid: Source switch DPID (positive integer, not bool).
+            dst_dpid: Neighbor switch DPID (positive integer, not bool).
+            port:     Output port number on src_dpid (positive integer, not bool).
 
         Raises:
-            ValueError: If port < 1 or src_dpid == dst_dpid.
+            ValueError: If port is invalid, DPIDs are invalid, or
+                        src_dpid == dst_dpid.
         """
+        # Validate before any mutation.
+        _require_dpid(src_dpid, "src_dpid")
+        _require_dpid(dst_dpid, "dst_dpid")
         if src_dpid == dst_dpid:
             raise ValueError(
                 f"[OPTIMIZER] update_port_map: src_dpid and dst_dpid must "
                 f"differ (got {src_dpid})."
             )
-        if not isinstance(port, int) or port < 1:
-            raise ValueError(
-                f"[OPTIMIZER] update_port_map: port must be a positive integer, "
-                f"got {port!r}."
-            )
+        _require_port(port, "port")
         self._port_map[(src_dpid, dst_dpid)] = port
         logger.debug(
             "[OPTIMIZER] Port-map updated: dpid=%d → dpid=%d = port %d.",
@@ -556,6 +662,8 @@ class RouteManager:
             src_dpid: Source switch DPID.
             dst_dpid: Neighbor switch DPID.
         """
+        _require_dpid(src_dpid, 'src_dpid')
+        _require_dpid(dst_dpid, 'dst_dpid')
         removed = self._port_map.pop((src_dpid, dst_dpid), None)
         if removed is not None:
             logger.info(
@@ -569,17 +677,15 @@ class RouteManager:
 
         Args:
             host_id:     Host identifier string.
-            switch_dpid: DPID of the access switch the host is attached to.
-            port:        Port number on that switch (must be ≥ 1).
+            switch_dpid: DPID of the access switch (positive integer, not bool).
+            port:        Port number on that switch (positive integer, not bool).
 
         Raises:
-            ValueError: If port < 1.
+            ValueError: If switch_dpid or port is invalid.
         """
-        if not isinstance(port, int) or port < 1:
-            raise ValueError(
-                f"[OPTIMIZER] update_host_port for '{host_id}': "
-                f"port must be a positive integer, got {port!r}."
-            )
+        # Validate before any mutation.
+        _require_dpid(switch_dpid, "switch_dpid")
+        _require_port(port, "port")
         self._host_ports[host_id] = (switch_dpid, port)
         logger.debug(
             "[OPTIMIZER] Host-port updated: '%s' → dpid=%d port=%d.",

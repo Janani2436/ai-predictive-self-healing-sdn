@@ -442,22 +442,18 @@ def test_unknown_dst_host_raises():
         rm.build_instructions(DIRECT_PATH, src_host="h1", dst_host="h99")
 
 
-def test_unknown_src_host_in_port_is_none():
-    """
-    A src_host not in host_ports results in in_port=None at the first switch,
-    which is allowed (the calling controller may supply it at rule installation
-    time).  No exception must be raised.
-    """
-    rm = RouteManager(port_map=FULL_PORT_MAP, host_ports=HOST_PORTS)
-    plan = rm.build_instructions(DIRECT_PATH, src_host=None, dst_host="h4")
-    assert plan.instructions[0].in_port is None
-
-
-def test_no_src_host_supplied_in_port_is_none():
-    """src_host=None → in_port=None at the first switch, no exception."""
+def test_unknown_src_host_in_port_is_none_now_rejected():
+    """Missing source attachment must reject the plan."""
     rm = _rm()
-    plan = rm.build_instructions(DIRECT_PATH, src_host=None, dst_host="h4")
-    assert plan.instructions[0].in_port is None
+    with pytest.raises(ValueError, match="ingress port"):
+        rm.build_instructions(DIRECT_PATH, src_host=None, dst_host="h4")
+
+
+def test_no_src_host_supplied_in_port_is_none_now_rejected():
+    """Missing source attachment must reject the plan."""
+    rm = _rm()
+    with pytest.raises(ValueError, match="ingress port"):
+        rm.build_instructions(DIRECT_PATH, src_host=None, dst_host="h4")
 
 
 # ---------------------------------------------------------------------------
@@ -638,3 +634,335 @@ def test_optimizer_via_c1_path_to_route_manager():
     rm = _rm()
     plan = rm.build_instructions(result.path, src_host="h1", dst_host="h4")
     assert plan.instructions[2].switch_dpid == DPID_C1
+
+
+# ---------------------------------------------------------------------------
+# Phase 3D.2 regression tests
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# 1 & 2 — Independent directional paths / build_reverse_instructions
+# ---------------------------------------------------------------------------
+
+
+def test_reverse_path_explicit_independent_path():
+    """
+    When reverse_path is supplied, it must be used exactly as provided
+    without being reversed internally.
+    SYNTHETIC DATA.
+    """
+    rm = _rm()
+    # Independently computed reverse path (A4→D2→C1→D1→A1) — via-C1.
+    rev = [DPID_A4, DPID_D2, DPID_C1, DPID_D1, DPID_A1]
+    plan = rm.build_reverse_instructions(
+        DIRECT_PATH, src_host="h1", dst_host="h4",
+        reverse_path=rev,
+    )
+    assert plan.path_dpids == tuple(rev)
+    assert plan.direction == "reverse"
+    assert plan.instructions[0].switch_dpid == DPID_A4
+    assert plan.instructions[-1].switch_dpid == DPID_A1
+
+
+def test_reverse_path_explicit_does_not_reverse_internally():
+    """
+    With reverse_path supplied, the forward path argument must be ignored
+    for routing; the plan must reflect the explicit reverse path, not its
+    mirror.
+    """
+    rm = _rm()
+    rev = [DPID_A4, DPID_D2, DPID_C1, DPID_D1, DPID_A1]
+    plan = rm.build_reverse_instructions(
+        DIRECT_PATH, src_host="h1", dst_host="h4",
+        reverse_path=rev,
+    )
+    # Path dpids must match rev exactly, not reversed(DIRECT_PATH).
+    assert list(plan.path_dpids) == rev
+
+
+def test_reverse_path_explicit_host_roles_swapped():
+    """
+    With an explicit reverse_path, dst_host becomes the source and
+    src_host becomes the destination.
+    """
+    rm = _rm()
+    rev = [DPID_A4, DPID_D2, DPID_D1, DPID_A1]
+    plan = rm.build_reverse_instructions(
+        DIRECT_PATH, src_host="h1", dst_host="h4",
+        reverse_path=rev,
+    )
+    assert plan.src_host == "h4"
+    assert plan.dst_host == "h1"
+
+
+def test_reverse_path_explicit_direction_label():
+    """direction must be 'reverse' even with an explicit reverse_path."""
+    rm = _rm()
+    rev = [DPID_A4, DPID_D2, DPID_D1, DPID_A1]
+    plan = rm.build_reverse_instructions(
+        DIRECT_PATH, src_host="h1", dst_host="h4",
+        reverse_path=rev,
+    )
+    assert plan.direction == "reverse"
+
+
+def test_reverse_path_explicit_wrong_start_raises():
+    """
+    When reverse_path is supplied, its first node must be the access switch
+    for dst_host.  A mismatched start raises ValueError.
+    """
+    rm = _rm()
+    # Starts at A1 instead of A4 — wrong endpoint for dst_host="h4".
+    bad_rev = [DPID_A1, DPID_D1, DPID_D2, DPID_A4]
+    with pytest.raises(ValueError, match="inconsistent with the selected path"):
+        rm.build_reverse_instructions(
+            DIRECT_PATH, src_host="h1", dst_host="h4",
+            reverse_path=bad_rev,
+        )
+
+
+def test_reverse_path_explicit_wrong_end_raises():
+    """
+    When reverse_path is supplied, its last node must be the access switch
+    for src_host.  A mismatched end raises ValueError.
+    """
+    rm = _rm()
+    # Ends at A4 instead of A1 — wrong endpoint for src_host="h1".
+    bad_rev = [DPID_A4, DPID_D2, DPID_D1, DPID_A4]
+    with pytest.raises((ValueError, KeyError)):
+        rm.build_reverse_instructions(
+            DIRECT_PATH, src_host="h1", dst_host="h4",
+            reverse_path=bad_rev,
+        )
+
+
+def test_legacy_mirror_reverse_still_works():
+    """
+    Calling build_reverse_instructions without reverse_path preserves the
+    original mirroring behaviour.
+    """
+    rm = _rm()
+    plan = rm.build_reverse_instructions(DIRECT_PATH, src_host="h1", dst_host="h4")
+    assert list(plan.path_dpids) == list(reversed(DIRECT_PATH))
+    assert plan.src_host == "h4"
+    assert plan.dst_host == "h1"
+
+
+def test_reverse_missing_port_for_explicit_path_raises():
+    """
+    When a reverse_path uses a hop not in the port map, KeyError is raised.
+    """
+    incomplete = dict(FULL_PORT_MAP)
+    del incomplete[(DPID_D2, DPID_C1)]
+    rm = RouteManager(port_map=incomplete, host_ports=HOST_PORTS)
+    rev = [DPID_A4, DPID_D2, DPID_C1, DPID_D1, DPID_A1]
+    with pytest.raises(KeyError, match="Port-map entry missing"):
+        rm.build_reverse_instructions(
+            DIRECT_PATH, src_host="h1", dst_host="h4",
+            reverse_path=rev,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2 — Forwarding safety
+# ---------------------------------------------------------------------------
+
+
+def test_cyclic_path_raises():
+    """A path that revisits a switch must be rejected."""
+    rm = _rm()
+    cyclic = [DPID_A1, DPID_D1, DPID_D2, DPID_D1, DPID_A4]
+    with pytest.raises(ValueError, match="repeated switches"):
+        rm.build_instructions(cyclic, src_host="h1", dst_host="h4")
+
+
+def test_missing_src_host_in_port_is_none_now_rejected():
+    """Missing source attachment must reject the plan."""
+    rm = _rm()
+    with pytest.raises(ValueError, match="ingress port"):
+        rm.build_instructions(DIRECT_PATH, src_host=None, dst_host="h4")
+
+
+def test_missing_dst_host_raises():
+    """dst_host not in host_ports → egress port unknown → ValueError."""
+    rm = _rm()
+    with pytest.raises(ValueError, match="egress port"):
+        rm.build_instructions(DIRECT_PATH, src_host="h1", dst_host="h_unknown")
+
+
+def test_identical_in_out_ports_single_switch_raises():
+    """
+    A single-switch path where ingress and egress ports are the same
+    must be rejected.
+    """
+    local_map: dict[str, tuple[int, int]] = {
+        "hA": (DPID_A1, 3),
+        "hB": (DPID_A1, 3),   # same port as hA — would loop
+    }
+    rm = RouteManager(port_map=FULL_PORT_MAP, host_ports=local_map)
+    with pytest.raises(ValueError, match="identical"):
+        rm.build_instructions([DPID_A1], src_host="hA", dst_host="hB")
+
+
+def test_valid_single_switch_different_ports():
+    """Single-switch path with distinct ingress and egress ports succeeds."""
+    local_map: dict[str, tuple[int, int]] = {
+        "hA": (DPID_A1, 1),
+        "hB": (DPID_A1, 3),
+    }
+    rm = RouteManager(port_map=FULL_PORT_MAP, host_ports=local_map)
+    plan = rm.build_instructions([DPID_A1], src_host="hA", dst_host="hB")
+    assert plan.instructions[0].in_port == 1
+    assert plan.instructions[0].out_port == 3
+
+
+# ---------------------------------------------------------------------------
+# 3 — Consistent DPID/port validation
+# ---------------------------------------------------------------------------
+
+
+def test_construction_bool_dpid_in_port_map_raises():
+    """Boolean DPIDs in port_map keys must be rejected at construction."""
+    with pytest.raises(ValueError, match="DPIDs must be integers"):
+        RouteManager(port_map={(True, DPID_D1): 2})
+
+
+def test_construction_float_dpid_in_port_map_raises():
+    """Float DPIDs in port_map keys must be rejected at construction."""
+    with pytest.raises(ValueError, match="DPIDs must be integers"):
+        RouteManager(port_map={(1.0, DPID_D1): 2})
+
+
+def test_construction_bool_port_in_port_map_raises():
+    """Boolean port numbers in port_map must be rejected at construction."""
+    with pytest.raises(ValueError, match="port number must be a positive integer"):
+        RouteManager(port_map={(DPID_A1, DPID_D1): True})
+
+
+def test_construction_bool_dpid_in_host_ports_raises():
+    """Boolean DPID in host_ports must be rejected at construction."""
+    with pytest.raises(ValueError, match="switch_dpid must be an integer"):
+        RouteManager(
+            port_map=FULL_PORT_MAP,
+            host_ports={"h1": (True, 1)},
+        )
+
+
+def test_construction_bool_port_in_host_ports_raises():
+    """Boolean port in host_ports must be rejected at construction."""
+    with pytest.raises(ValueError, match="port must be a positive integer"):
+        RouteManager(
+            port_map=FULL_PORT_MAP,
+            host_ports={"h1": (DPID_A1, True)},
+        )
+
+
+def test_update_port_map_bool_src_raises():
+    rm = _rm()
+    with pytest.raises(ValueError, match="positive integer DPID"):
+        rm.update_port_map(True, DPID_D1, 2)
+
+
+def test_update_port_map_float_src_raises():
+    rm = _rm()
+    with pytest.raises(ValueError, match="positive integer DPID"):
+        rm.update_port_map(4.0, DPID_D1, 2)
+
+
+def test_update_port_map_bool_port_raises():
+    rm = _rm()
+    with pytest.raises(ValueError, match="positive integer port number"):
+        rm.update_port_map(DPID_A1, DPID_D1, True)
+
+
+def test_update_host_port_bool_dpid_raises():
+    rm = _rm()
+    with pytest.raises(ValueError, match="positive integer DPID"):
+        rm.update_host_port("h1", True, 1)
+
+
+def test_update_host_port_bool_port_raises():
+    rm = _rm()
+    with pytest.raises(ValueError, match="positive integer port number"):
+        rm.update_host_port("h1", DPID_A1, True)
+
+
+def test_path_bool_node_raises():
+    """Boolean values in the path list must be rejected."""
+    rm = _rm()
+    with pytest.raises(ValueError, match="invalid DPID"):
+        rm.build_instructions([DPID_A1, True, DPID_D2, DPID_A4],
+                               src_host="h1", dst_host="h4")
+
+
+def test_path_float_node_raises():
+    """Float values in the path list must be rejected."""
+    rm = _rm()
+    with pytest.raises(ValueError, match="invalid DPID"):
+        rm.build_instructions([DPID_A1, 2.0, DPID_D2, DPID_A4],
+                               src_host="h1", dst_host="h4")
+
+
+def test_invalid_update_does_not_mutate_state():
+    """
+    A rejected update_port_map call must not partially change internal state.
+    """
+    rm = _rm()
+    original_port = rm._port_map.get((DPID_A1, DPID_D1))
+    with pytest.raises(ValueError):
+        rm.update_port_map(DPID_A1, DPID_D1, True)   # bool port
+    assert rm._port_map.get((DPID_A1, DPID_D1)) == original_port
+
+
+def test_invalid_host_update_does_not_mutate_state():
+    """
+    A rejected update_host_port call must not partially change internal state.
+    """
+    rm = _rm()
+    original = rm._host_ports.get("h1")
+    with pytest.raises(ValueError):
+        rm.update_host_port("h1", True, 1)   # bool dpid
+    assert rm._host_ports.get("h1") == original
+
+@pytest.mark.parametrize("invalid_dpid", [True, False, 1.0, 0, -1, "1"])
+def test_remove_port_map_rejects_invalid_dpid(invalid_dpid):
+    rm = _rm()
+
+    with pytest.raises(ValueError):
+        rm.remove_port_map_entry(invalid_dpid, 2)
+
+    with pytest.raises(ValueError):
+        rm.remove_port_map_entry(2, invalid_dpid)
+
+    plan = rm.build_instructions(
+        DIRECT_PATH, src_host="h1", dst_host="h4"
+    )
+    assert len(plan.instructions) == len(DIRECT_PATH)
+
+
+@pytest.mark.parametrize("source", [None, "h_unknown"])
+def test_missing_source_attachment_rejected(source):
+    rm = _rm()
+    with pytest.raises(ValueError, match="ingress port"):
+        rm.build_instructions(
+            DIRECT_PATH, src_host=source, dst_host="h4"
+        )
+
+
+def test_single_switch_missing_source_rejected():
+    rm = RouteManager(
+        port_map={},
+        host_ports={"destination": (1, 3)}
+    )
+    with pytest.raises(ValueError, match="ingress port"):
+        rm.build_instructions(
+            [1], src_host=None, dst_host="destination"
+        )
+
+
+def test_reverse_missing_ingress_attachment_rejected():
+    rm = _rm()
+    with pytest.raises(ValueError, match="ingress port"):
+        rm.build_reverse_instructions(
+            DIRECT_PATH, src_host="h1", dst_host=None
+        )
