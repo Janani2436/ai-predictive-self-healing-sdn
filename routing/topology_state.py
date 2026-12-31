@@ -57,7 +57,7 @@ Usage
     ts = TopologyState()
     ts.register_switch(1)
     ts.register_switch(2)
-    ts.add_link(src_dpid=1, src_port=4, dst_dpid=2, dst_port=1)
+    ts.add_bidirectional_link(1, 4, 2, 1)
     ts.set_link_state(src_dpid=1, dst_dpid=2, state=LinkState.FORWARDING)
     ts.set_link_state(src_dpid=2, dst_dpid=1, state=LinkState.FORWARDING)
     port_map = ts.forwarding_port_map()
@@ -194,6 +194,7 @@ class TopologyState:
         Args:
             dpid: Integer datapath ID.
         """
+        _require_positive_int(dpid, "dpid")
         if dpid not in self._switches:
             logger.debug(
                 "[OPTIMIZER] remove_switch: dpid=%d not registered; no-op.", dpid
@@ -218,6 +219,7 @@ class TopologyState:
 
     def has_switch(self, dpid: int) -> bool:
         """Return True if the switch is currently registered."""
+        _require_positive_int(dpid, "dpid")
         return dpid in self._switches
 
     @property
@@ -262,6 +264,7 @@ class TopologyState:
         _require_positive_int(dst_dpid, "dst_dpid")
         _require_positive_int(src_port, "src_port")
         _require_positive_int(dst_port, "dst_port")
+        _require_link_state(state)
 
         if src_dpid == dst_dpid:
             raise ValueError(
@@ -291,7 +294,9 @@ class TopologyState:
                     f"Supplied: src_port={src_port} dst_port={dst_port}. "
                     f"Use update_link_ports() to change port assignments explicitly."
                 )
-            # Same ports, just update state.
+            # Default discovery must not erase verified state.
+            if state is LinkState.UNKNOWN:
+                return
             existing.state = state
             logger.debug(
                 "[OPTIMIZER] Link dpid=%d→dpid=%d already exists; state updated to %s.",
@@ -335,8 +340,17 @@ class TopologyState:
         Raises:
             ValueError: Same conditions as ``add_link``.
         """
-        self.add_link(dpid_a, port_a, dpid_b, port_b, state)
-        self.add_link(dpid_b, port_b, dpid_a, port_a, state)
+        original = self._links
+        self._links = {
+            (r.src_dpid, r.dst_dpid): r
+            for r in self.all_links_snapshot()
+        }
+        try:
+            self.add_link(dpid_a, port_a, dpid_b, port_b, state)
+            self.add_link(dpid_b, port_b, dpid_a, port_a, state)
+        except Exception:
+            self._links = original
+            raise
 
     def remove_link(self, src_dpid: int, dst_dpid: int) -> None:
         """
@@ -348,9 +362,14 @@ class TopologyState:
             src_dpid: Source DPID.
             dst_dpid: Destination DPID.
         """
+        _require_positive_int(src_dpid, "src_dpid")
+        _require_positive_int(dst_dpid, "dst_dpid")
         key = (src_dpid, dst_dpid)
         removed = self._links.pop(key, None)
         if removed is not None:
+            reverse = self._links.get((dst_dpid, src_dpid))
+            if reverse is not None:
+                reverse.state = LinkState.UNKNOWN
             logger.info(
                 "[OPTIMIZER] Link removed: dpid=%d→dpid=%d.", src_dpid, dst_dpid
             )
@@ -382,6 +401,8 @@ class TopologyState:
         Raises:
             ValueError: For invalid ports or if the link does not exist.
         """
+        _require_positive_int(src_dpid, "src_dpid")
+        _require_positive_int(dst_dpid, "dst_dpid")
         _require_positive_int(src_port, "src_port")
         _require_positive_int(dst_port, "dst_port")
         key = (src_dpid, dst_dpid)
@@ -392,8 +413,14 @@ class TopologyState:
                 f"dpid={src_dpid}→dpid={dst_dpid}. Add the link first."
             )
         old_src, old_dst = record.src_port, record.dst_port
+        if (old_src, old_dst) == (src_port, dst_port):
+            return
         record.src_port = src_port
         record.dst_port = dst_port
+        record.state = LinkState.UNKNOWN
+        reverse = self._links.get((dst_dpid, src_dpid))
+        if reverse is not None:
+            reverse.state = LinkState.UNKNOWN
         logger.info(
             "[OPTIMIZER] Link ports updated: dpid=%d→dpid=%d "
             "src_port %d→%d  dst_port %d→%d.",
@@ -418,6 +445,9 @@ class TopologyState:
         Raises:
             KeyError: If no link record exists for (src_dpid, dst_dpid).
         """
+        _require_positive_int(src_dpid, "src_dpid")
+        _require_positive_int(dst_dpid, "dst_dpid")
+        _require_link_state(state)
         key = (src_dpid, dst_dpid)
         record = self._links.get(key)
         if record is None:
@@ -443,6 +473,8 @@ class TopologyState:
         Returns:
             ``LinkState`` or None.
         """
+        _require_positive_int(src_dpid, "src_dpid")
+        _require_positive_int(dst_dpid, "dst_dpid")
         record = self._links.get((src_dpid, dst_dpid))
         return record.state if record is not None else None
 
@@ -459,6 +491,8 @@ class TopologyState:
         Returns:
             ``LinkRecord`` copy or None.
         """
+        _require_positive_int(src_dpid, "src_dpid")
+        _require_positive_int(dst_dpid, "dst_dpid")
         record = self._links.get((src_dpid, dst_dpid))
         if record is None:
             return None
@@ -472,11 +506,23 @@ class TopologyState:
 
     def has_link(self, src_dpid: int, dst_dpid: int) -> bool:
         """Return True if a directed link record exists for (src_dpid, dst_dpid)."""
+        _require_positive_int(src_dpid, "src_dpid")
+        _require_positive_int(dst_dpid, "dst_dpid")
         return (src_dpid, dst_dpid) in self._links
 
     # ------------------------------------------------------------------
     # Forwarding snapshot
     # ------------------------------------------------------------------
+
+    def _is_link_eligible(self, rec: LinkRecord) -> bool:
+        reverse = self._links.get((rec.dst_dpid, rec.src_dpid))
+        return (
+            rec.is_forwarding()
+            and reverse is not None
+            and reverse.is_forwarding()
+            and rec.src_port == reverse.dst_port
+            and rec.dst_port == reverse.src_port
+        )
 
     def forwarding_port_map(self) -> ForwardingPortMap:
         """
@@ -485,8 +531,8 @@ class TopologyState:
         The result maps ``(src_dpid, dst_dpid) -> src_output_port`` and is
         directly usable as the ``port_map`` argument to ``RouteManager``.
 
-        Only links whose state is exactly ``LinkState.FORWARDING`` are
-        included.  UNKNOWN, BLOCKED and DOWN links are excluded.
+        Both reciprocal records must be FORWARDING and their port
+        mappings must agree. All other links are excluded.
 
         Returns:
             A fresh ``dict``; modifications do not affect internal state.
@@ -494,7 +540,7 @@ class TopologyState:
         result: ForwardingPortMap = {
             (rec.src_dpid, rec.dst_dpid): rec.src_port
             for rec in self._links.values()
-            if rec.is_forwarding()
+            if self._is_link_eligible(rec)
         }
         logger.debug(
             "[OPTIMIZER] forwarding_port_map(): %d forwarding link(s) of %d total.",
@@ -531,8 +577,8 @@ class TopologyState:
 
     @property
     def forwarding_link_count(self) -> int:
-        """Number of directed links currently in FORWARDING state."""
-        return sum(1 for rec in self._links.values() if rec.is_forwarding())
+        """Number of directed links eligible at both endpoints."""
+        return len(self.forwarding_port_map())
 
 
 # ---------------------------------------------------------------------------
@@ -554,3 +600,9 @@ def _require_positive_int(value: int, name: str) -> None:
         raise ValueError(
             f"[OPTIMIZER] {name} must be a positive integer, got {value!r}."
         )
+
+
+def _require_link_state(state: object) -> None:
+    """Reject invalid link states before any mutation."""
+    if not isinstance(state, LinkState):
+        raise ValueError(f"Expected LinkState, got {state!r}.")

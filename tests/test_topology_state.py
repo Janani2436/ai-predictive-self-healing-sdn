@@ -459,8 +459,10 @@ def test_get_link_nonexistent_returns_none():
 def test_update_link_ports_changes_src_port():
     ts = _two_switch_state(state=LinkState.FORWARDING)
     ts.update_link_ports(DPID_A1, 5, DPID_D1, 1)
-    pm = ts.forwarding_port_map()
-    assert pm[(DPID_A1, DPID_D1)] == 5
+    assert ts.get_link(DPID_A1, DPID_D1).src_port == 5
+    assert ts.forwarding_port_map() == {}
+    assert ts.get_link_state(DPID_A1, DPID_D1) is LinkState.UNKNOWN
+    assert ts.get_link_state(DPID_D1, DPID_A1) is LinkState.UNKNOWN
 
 
 def test_update_link_ports_changes_dst_port():
@@ -574,7 +576,7 @@ def test_forwarding_link_count_partial():
     ts = _two_switch_state(state=LinkState.UNKNOWN)
     assert ts.forwarding_link_count == 0
     ts.set_link_state(DPID_A1, DPID_D1, LinkState.FORWARDING)
-    assert ts.forwarding_link_count == 1
+    assert ts.forwarding_link_count == 0
     ts.set_link_state(DPID_D1, DPID_A1, LinkState.FORWARDING)
     assert ts.forwarding_link_count == 2
 
@@ -610,3 +612,108 @@ def test_link_record_is_forwarding_false_for_down():
         src_dpid=1, src_port=1, dst_dpid=2, dst_port=1, state=LinkState.DOWN
     )
     assert rec.is_forwarding() is False
+
+@pytest.mark.parametrize("bad_state", ["FORWARDING", None, True, 1])
+def test_invalid_link_state_preserves_topology(bad_state):
+    ts = _two_switch_state(LinkState.FORWARDING)
+    before = ts.all_links_snapshot()
+
+    with pytest.raises(ValueError):
+        ts.set_link_state(DPID_A1, DPID_D1, bad_state)
+
+    with pytest.raises(ValueError):
+        ts.add_link(DPID_A1, 2, DPID_D1, 1, bad_state)
+
+    assert ts.all_links_snapshot() == before
+
+
+def test_bidirectional_registration_is_atomic():
+    ts = TopologyState()
+    ts.register_switch(1)
+    ts.register_switch(2)
+    ts.add_link(2, 7, 1, 8, LinkState.BLOCKED)
+    before = ts.all_links_snapshot()
+
+    with pytest.raises(ValueError):
+        ts.add_bidirectional_link(1, 3, 2, 4)
+
+    assert ts.all_links_snapshot() == before
+    assert not ts.has_link(1, 2)
+
+
+@pytest.mark.parametrize("state", [
+    LinkState.FORWARDING,
+    LinkState.BLOCKED,
+    LinkState.DOWN,
+])
+def test_rediscovery_preserves_verified_state(state):
+    ts = _two_switch_state(state)
+    ts.add_bidirectional_link(DPID_A1, 2, DPID_D1, 1)
+    assert ts.get_link_state(DPID_A1, DPID_D1) is state
+    assert ts.get_link_state(DPID_D1, DPID_A1) is state
+
+
+@pytest.mark.parametrize("state", [
+    LinkState.UNKNOWN,
+    LinkState.BLOCKED,
+    LinkState.DOWN,
+])
+def test_unverified_endpoint_excludes_both_directions(state):
+    ts = _two_switch_state(LinkState.FORWARDING)
+    ts.set_link_state(DPID_D1, DPID_A1, state)
+    assert ts.forwarding_port_map() == {}
+    assert ts.forwarding_link_count == 0
+
+
+def test_mismatched_reciprocal_ports_are_ineligible():
+    ts = _two_switch_state(LinkState.FORWARDING)
+    ts.update_link_ports(DPID_A1, 5, DPID_D1, 1)
+    ts.set_link_state(DPID_A1, DPID_D1, LinkState.FORWARDING)
+    ts.set_link_state(DPID_D1, DPID_A1, LinkState.FORWARDING)
+    assert ts.forwarding_port_map() == {}
+
+    ts.update_link_ports(DPID_D1, 1, DPID_A1, 5)
+    ts.set_link_state(DPID_A1, DPID_D1, LinkState.FORWARDING)
+    ts.set_link_state(DPID_D1, DPID_A1, LinkState.FORWARDING)
+    assert ts.forwarding_port_map()[(DPID_A1, DPID_D1)] == 5
+
+
+def test_unchanged_ports_preserve_eligibility():
+    ts = _two_switch_state(LinkState.FORWARDING)
+    before = ts.forwarding_port_map()
+    ts.update_link_ports(DPID_A1, 2, DPID_D1, 1)
+    assert ts.forwarding_port_map() == before
+
+
+def test_removed_direction_invalidates_surviving_endpoint():
+    ts = _two_switch_state(LinkState.FORWARDING)
+    ts.remove_link(DPID_A1, DPID_D1)
+    assert ts.forwarding_port_map() == {}
+    assert ts.get_link_state(DPID_D1, DPID_A1) is LinkState.UNKNOWN
+
+
+@pytest.mark.parametrize("bad_dpid", [True, 1.0, False, 0, -1, "1"])
+def test_invalid_dpid_cannot_access_or_mutate_topology(bad_dpid):
+    ts = TopologyState()
+    ts.register_switch(1)
+    ts.register_switch(2)
+    ts.add_bidirectional_link(1, 3, 2, 4, LinkState.FORWARDING)
+    before = ts.all_links_snapshot()
+
+    operations = [
+        lambda: ts.remove_switch(bad_dpid),
+        lambda: ts.has_switch(bad_dpid),
+        lambda: ts.remove_link(bad_dpid, 2),
+        lambda: ts.update_link_ports(bad_dpid, 5, 2, 4),
+        lambda: ts.set_link_state(bad_dpid, 2, LinkState.DOWN),
+        lambda: ts.get_link_state(bad_dpid, 2),
+        lambda: ts.get_link(bad_dpid, 2),
+        lambda: ts.has_link(bad_dpid, 2),
+    ]
+
+    for operation in operations:
+        with pytest.raises(ValueError):
+            operation()
+
+    assert ts.switches == frozenset({1, 2})
+    assert ts.all_links_snapshot() == before
