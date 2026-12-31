@@ -269,3 +269,176 @@ def test_invalid_freshness_limit(measurement, max_age):
 def test_invalid_calculated_measurement(previous, current):
     with pytest.raises(ValueError, match="Non-finite"):
         calculate_measurement(previous, current, 1e-320)
+
+
+# ---------------------------------------------------------------------------
+# PortMeasurement.__post_init__ — direct construction validation
+# ---------------------------------------------------------------------------
+
+from monitoring.measurement import PortMeasurement
+
+
+def _valid_kwargs(measurement):
+    """Return keyword arguments that reproduce a valid PortMeasurement."""
+    return dict(
+        timestamp=measurement.timestamp,
+        dpid=measurement.dpid,
+        port_no=measurement.port_no,
+        interval_seconds=measurement.interval_seconds,
+        capacity_mbps=measurement.capacity_mbps,
+        tx_bytes=measurement.tx_bytes,
+        rx_bytes=measurement.rx_bytes,
+        tx_throughput_mbps=measurement.tx_throughput_mbps,
+        rx_throughput_mbps=measurement.rx_throughput_mbps,
+        tx_utilization_pct=measurement.tx_utilization_pct,
+        rx_utilization_pct=measurement.rx_utilization_pct,
+    )
+
+
+def test_direct_construction_valid(measurement):
+    """PortMeasurement can be constructed directly with valid values."""
+    kw = _valid_kwargs(measurement)
+    m = PortMeasurement(**kw)
+    assert m.tx_throughput_mbps == pytest.approx(96.0)
+    assert m.rx_throughput_mbps == pytest.approx(0.55)
+
+
+def test_direct_construction_invalid_dpid(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["dpid"] = 0
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_bool_dpid(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["dpid"] = True
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_invalid_port_no(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["port_no"] = 0
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_naive_timestamp(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["timestamp"] = datetime(2026, 12, 31)   # no timezone
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_negative_tx_bytes(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["tx_bytes"] = -1
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_negative_rx_bytes(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["rx_bytes"] = -1
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_zero_interval(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["interval_seconds"] = 0.0
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_negative_interval(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["interval_seconds"] = -1.0
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_zero_capacity(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["capacity_mbps"] = 0.0
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_negative_throughput(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["tx_throughput_mbps"] = -1.0
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_inf_throughput(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["rx_throughput_mbps"] = float("inf")
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_nan_utilization(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["tx_utilization_pct"] = float("nan")
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_negative_utilization(measurement):
+    kw = _valid_kwargs(measurement)
+    kw["tx_utilization_pct"] = -0.1
+    with pytest.raises(ValueError):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_inconsistent_tx_utilization(measurement):
+    """tx_utilization_pct that does not match throughput / capacity must be rejected."""
+    kw = _valid_kwargs(measurement)
+    kw["tx_utilization_pct"] = 50.0   # real value is 96.0
+    with pytest.raises(ValueError, match="inconsistent"):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_inconsistent_rx_utilization(measurement):
+    """rx_utilization_pct that does not match throughput / capacity must be rejected."""
+    kw = _valid_kwargs(measurement)
+    kw["rx_utilization_pct"] = 99.0   # real value is 0.55
+    with pytest.raises(ValueError, match="inconsistent"):
+        PortMeasurement(**kw)
+
+
+def test_direct_construction_uncapped_utilization_above_100(previous, current):
+    """
+    Diagnostic utilization above 100% (capacity underestimate) is preserved
+    and must NOT be rejected by __post_init__.
+    SYNTHETIC DATA.
+    """
+    # capacity=50 → tx_util=192%, rx_util≈1.1%
+    m = calculate_measurement(previous, current, 50)
+    assert m.tx_utilization_pct == pytest.approx(192.0)
+
+    # Direct construction with the same values must also succeed.
+    kw = _valid_kwargs(m)
+    m2 = PortMeasurement(**kw)
+    assert m2.tx_utilization_pct == pytest.approx(192.0)
+    assert m2.utilization_pct == 100.0        # capped legacy property
+    assert m2.ml_features()["utilization_pct"] == 100.0
+
+
+def test_direct_construction_dpid_string_normalized(measurement):
+    """String DPIDs must be normalized to their integer form."""
+    kw = _valid_kwargs(measurement)
+    kw["dpid"] = "0000000000000004"
+    m = PortMeasurement(**kw)
+    assert m.dpid == 4
+
+
+def test_direct_construction_timestamp_string_normalized(measurement):
+    """ISO timestamp strings must be normalized to UTC datetime."""
+    kw = _valid_kwargs(measurement)
+    kw["timestamp"] = "2026-12-31T00:00:00+00:00"
+    m = PortMeasurement(**kw)
+    assert m.timestamp.tzinfo is not None

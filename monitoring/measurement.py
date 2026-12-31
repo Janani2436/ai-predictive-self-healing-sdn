@@ -121,6 +121,71 @@ class PortMeasurement:
     tx_utilization_pct: float
     rx_utilization_pct: float
 
+    def __post_init__(self):
+        # --- identifiers and timestamp ---
+        object.__setattr__(self, "dpid", normalize_dpid(self.dpid))
+        _integer("port_no", self.port_no, 1, OFPP_MAX - 1)
+        object.__setattr__(
+            self, "timestamp", normalize_timestamp(self.timestamp)
+        )
+
+        # --- cumulative byte counters ---
+        _integer("tx_bytes", self.tx_bytes, 0, MAX_COUNTER)
+        _integer("rx_bytes", self.rx_bytes, 0, MAX_COUNTER)
+
+        # --- interval and capacity (strictly positive) ---
+        object.__setattr__(
+            self,
+            "interval_seconds",
+            _number("interval_seconds", self.interval_seconds, positive=True),
+        )
+        object.__setattr__(
+            self,
+            "capacity_mbps",
+            _number("capacity_mbps", self.capacity_mbps, positive=True),
+        )
+
+        # --- throughput (finite, non-negative) ---
+        object.__setattr__(
+            self,
+            "tx_throughput_mbps",
+            _number("tx_throughput_mbps", self.tx_throughput_mbps),
+        )
+        object.__setattr__(
+            self,
+            "rx_throughput_mbps",
+            _number("rx_throughput_mbps", self.rx_throughput_mbps),
+        )
+
+        # --- utilization (finite, non-negative; uncapped above 100 is valid) ---
+        object.__setattr__(
+            self,
+            "tx_utilization_pct",
+            _number("tx_utilization_pct", self.tx_utilization_pct),
+        )
+        object.__setattr__(
+            self,
+            "rx_utilization_pct",
+            _number("rx_utilization_pct", self.rx_utilization_pct),
+        )
+
+        # --- consistency: utilization must equal throughput / capacity * 100 ---
+        # Uses relative tolerance 1e-9 and absolute tolerance 1e-9 to allow
+        # for harmless IEEE 754 rounding while catching fabricated values.
+        capacity = self.capacity_mbps
+        for name, mbps, util in (
+            ("tx", self.tx_throughput_mbps, self.tx_utilization_pct),
+            ("rx", self.rx_throughput_mbps, self.rx_utilization_pct),
+        ):
+            expected = mbps / capacity * 100.0
+            if not math.isclose(util, expected, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(
+                    f"{name}_utilization_pct ({util!r}) is inconsistent with "
+                    f"{name}_throughput_mbps ({mbps!r}) and "
+                    f"capacity_mbps ({capacity!r}). "
+                    f"Expected {expected!r}."
+                )
+
     @property
     def utilization_pct(self):
         """Legacy capped TX utilization used during ML training."""
