@@ -117,24 +117,43 @@ class TestMonitoringControllerClass:
         assert "OFPPortStatsRequest" in source
         assert "OFPP_ANY" in source
 
-    def test_real_byte_delta_calculation_present(self):
+    def test_validated_counter_samples_used(self):
         source = _read_source()
+        assert "PortCounterSample" in source
         assert "stat.tx_bytes" in source
         assert "stat.rx_bytes" in source
-        assert "tx_delta" in source
-        assert "rx_delta" in source
-        assert "previous_stats" in source
 
-    def test_throughput_calculation_present(self):
+    def test_measurement_tracker_integration(self):
         source = _read_source()
-        assert "tx_mbps" in source
-        assert "rx_mbps" in source
-        assert "1_000_000" in source
-
-    def test_utilization_calculation_present(self):
-        source = _read_source()
-        assert "utilization_pct" in source
+        assert "MeasurementTracker" in source
+        assert "self.measurement_tracker.observe(sample)" in source
+        assert "measurement.csv_row()" in source
         assert "link_capacity_mbps" in source
+
+    def test_no_duplicate_throughput_calculations(self):
+        source = _read_source()
+        assert "tx_delta" not in source
+        assert "rx_delta" not in source
+        assert "previous_stats" not in source
+
+    def test_switch_measurement_invalidation(self):
+        source = _read_source()
+        assert "self.measurement_tracker.invalidate_switch" in source
+
+    def test_port_status_measurement_invalidation(self):
+        source = _read_source()
+        assert "EventOFPPortStatus" in source
+        assert "self.measurement_tracker.invalidate_port" in source
+        assert "port_status_handler" in _get_class_methods(
+            "MonitoringController"
+        )
+
+    def test_fresh_measurement_access(self):
+        source = _read_source()
+        assert "self.measurement_tracker.fresh_snapshot" in source
+        assert "get_fresh_measurements" in _get_class_methods(
+            "MonitoringController"
+        )
 
     def test_special_openflow_ports_are_skipped(self):
         source = _read_source()
